@@ -25,6 +25,115 @@ SUCCESS      = "#22c55e"
 ERROR_COL    = "#ef4444"
 BORDER       = "#30363d"
 
+
+# ================= YARDIMCI AYRIŞTIRICILAR =================
+
+PRODUCT_URL_RE = re.compile(
+    r"^https://www\.nadirkitap\.com/[^/?#]+(?:kitap|dergi|efemera|obje|plak|film|muzik|sanat)?\d+\.html$",
+    re.IGNORECASE,
+)
+PRICE_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d{3})*(?:,\d{2})|\d+(?:,\d{2})|\d+(?:\.\d{2}))\s*(?:TL|₺)", re.IGNORECASE)
+
+
+def normalize_nadirkitap_url(href):
+    """Göreli NadirKitap ürün linklerini mutlak URL'ye çevirir."""
+    if not href:
+        return None
+    href = href.strip()
+    if href.startswith("//"):
+        href = "https:" + href
+    elif href.startswith("/"):
+        href = "https://www.nadirkitap.com" + href
+    elif not href.startswith("http"):
+        href = "https://www.nadirkitap.com/" + href.lstrip("/")
+    return href.split("#", 1)[0]
+
+
+def parse_price_values(text):
+    """Türkçe fiyat metinlerinden sayısal TL değerlerini döndürür."""
+    prices = []
+    for match in PRICE_RE.finditer(text or ""):
+        raw = match.group(1)
+        cleaned = raw.replace(".", "").replace(",", ".") if "," in raw else raw
+        try:
+            prices.append(float(cleaned))
+        except ValueError:
+            continue
+    return prices
+
+
+def is_product_url(url):
+    """Arama sonuçlarındaki ürün detay URL'lerini kategori/yardım linklerinden ayırır."""
+    return bool(url and PRODUCT_URL_RE.match(url))
+
+
+def clean_title(text, fallback):
+    """Ürün başlığı olarak gösterilmeye uygun kısa metni seçer."""
+    title = re.sub(r"\s+", " ", (text or "")).strip()
+    if not title or title.lower() == "sepete ekle" or PRICE_RE.fullmatch(title):
+        title = fallback
+    return title[:100]
+
+
+def collect_product_candidates(page):
+    """
+    Güncel NadirKitap arama sayfasından ürün linklerini ve yakındaki fiyat metnini toplar.
+    Site artık ürünleri /kitap/ yolu altında değil, kökte *kitap123.html veya
+    *dergi123.html biçiminde yayınladığı için eski seçicilerin yanında bu
+    genel HTML desenini de destekler.
+    """
+    candidates = page.evaluate(
+        r"""() => {
+            const priceRe = /(?:\d{1,3}(?:\.\d{3})*(?:,\d{2})|\d+(?:,\d{2})|\d+(?:\.\d{2}))\s*(?:TL|₺)/i;
+            const productRe = /^https:\/\/www\.nadirkitap\.com\/[^/?#]+(?:kitap|dergi|efemera|obje|plak|film|muzik|sanat)?\d+\.html$/i;
+            const byUrl = new Map();
+
+            for (const a of Array.from(document.querySelectorAll("a[href*='.html']"))) {
+                let url;
+                try {
+                    url = new URL(a.getAttribute("href"), location.href).href.split("#")[0];
+                } catch (_) {
+                    continue;
+                }
+                if (!productRe.test(url)) continue;
+
+                let node = a;
+                let container = null;
+                for (let depth = 0; node && depth < 9; depth += 1, node = node.parentElement) {
+                    const txt = node.innerText || "";
+                    if (priceRe.test(txt) && txt.length < 2500) {
+                        container = node;
+                        break;
+                    }
+                }
+                if (!container) continue;
+
+                const titleAnchor = Array.from(container.querySelectorAll("a[href]")).find((candidate) => {
+                    let candidateUrl;
+                    try {
+                        candidateUrl = new URL(candidate.getAttribute("href"), location.href).href.split("#")[0];
+                    } catch (_) {
+                        return false;
+                    }
+                    const text = (candidate.innerText || candidate.getAttribute("title") || "").trim();
+                    return candidateUrl === url && text && !priceRe.test(text) && text.toLowerCase() !== "sepete ekle";
+                });
+
+                const title = titleAnchor
+                    ? (titleAnchor.innerText || titleAnchor.getAttribute("title") || "")
+                    : (a.innerText || a.getAttribute("title") || "");
+                const text = container.innerText || "";
+
+                const current = byUrl.get(url);
+                if (!current || (title && title.length > current.title.length) || text.length < current.text.length) {
+                    byUrl.set(url, { url, title, text });
+                }
+            }
+            return Array.from(byUrl.values());
+        }"""
+    )
+    return candidates or []
+
 # ================= YENİ Playwright SCRAPER =================
 
 def find_cheapest_by_isbn(browser, main_page_url, log_fn=None):
@@ -194,68 +303,43 @@ def search_book(browser, query: str, log_fn=None, delay: float = 1.0):
         # 2. Kitap linklerinin ortaya çıkması için biraz daha bekle
         page.wait_for_timeout(3000)  # 3 saniye ekstra bekle
 
-        # 3. Tüm kitap linklerini bul
-        items = page.locator("a[href*='/kitap/']").all()
+        # 3. Güncel ürün linklerini ve fiyatları DOM'dan topla
+        candidates = collect_product_candidates(page)
 
-        if not items:
-            log("  ⚠️ Hiç kitap linki bulunamadı. Sayfa yapısı değişmiş olabilir.")
+        if not candidates:
+            log("  ⚠️ Ürün linki/fiyatı bulunamadı. Sayfa yapısı değişmiş olabilir.")
             ctx.close()
             return None, None, None
 
-        log(f"  📚 Toplam {len(items)} kitap linki bulundu. Fiyatlar okunuyor...")
+        log(f"  📚 Toplam {len(candidates)} ürün adayı bulundu. Fiyatlar okunuyor...")
 
         best_price = float("inf")
         best_url = None
         best_title = None
 
-        for link_el in items:
+        for candidate in candidates:
             try:
-                # Linkin bulunduğu satırı veya kartı bul
-                parent_row = link_el.locator(
-                    "xpath=ancestor::tr | ancestor::div[contains(@class, 'productItem')]").first
-                if parent_row.count() == 0:
-                    parent_row = link_el.locator("xpath=..")
-
-                # Fiyatı bul
-                price_text = ""
-                for sel in [".fiyat", ".price", ".product-price", "td:nth-child(3)", ".col-price"]:
-                    price_el = parent_row.locator(sel).first
-                    if price_el.count() > 0:
-                        price_text = price_el.inner_text().strip()
-                        if price_text:
-                            break
-
-                if not price_text:
+                href = normalize_nadirkitap_url(candidate.get("url"))
+                if not is_product_url(href):
                     continue
 
-                # Fiyatı sayıya çevir
-                cleaned = re.sub(r"[^\d,\.]", "", price_text.replace("\xa0", "").replace("TL", "").replace("₺", ""))
-                if "," in cleaned and "." in cleaned:
-                    cleaned = cleaned.replace(".", "").replace(",", ".")
-                elif "," in cleaned:
-                    cleaned = cleaned.replace(",", ".")
+                prices = parse_price_values(candidate.get("text", ""))
+                if not prices:
+                    continue
 
-                price = float(cleaned)
+                # İndirimli ürünlerde eski ve yeni fiyat birlikte yazılabiliyor;
+                # kullanıcı için ödenecek tutar en düşük görünen TL değeridir.
+                price = min(prices)
+                title = clean_title(candidate.get("title"), query)
 
-                # Link URL'ini al
-                href = link_el.get_attribute("href")
-                if href:
-                    if not href.startswith("http"):
-                        href = "https://www.nadirkitap.com" + href
+                if price < best_price:
+                    best_price = price
+                    best_url = href
+                    best_title = title
+                    log(f"  💰 Yeni en ucuz: {price:.2f} ₺ -> {href[:80]}...")
 
-                    title = link_el.inner_text().strip() or link_el.get_attribute("title") or query
-                    if len(title) > 100:
-                        title = title[:100]
-
-                    if price < best_price:
-                        best_price = price
-                        best_url = href
-                        best_title = title
-                        log(f"  💰 Yeni en ucuz: {price:.2f} ₺ -> {href[:80]}...")
-
-            except Exception as e:
+            except Exception:
                 continue
-
         ctx.close()
 
         if best_url:
